@@ -21,13 +21,12 @@ def search(indexes: ClipIndexes, weights: dict, clip_count: int, top_k: int) -> 
                 continue
 
             scores = indexes.by_code(code)
-            label = code.decode("ascii")
             candidates[code] = {
-                "code": label,
+                "code": code,
                 "scores": scores,
                 "total": sum(scores[dimension] * weights[dimension] for dimension in DIMENSIONS),
             }
-            new_clips.append(label)
+            new_clips.append(code)
 
         winners = sorted(candidates.values(), key=by_rank)[:top_k]
         cutoff = winners[-1]["total"] if len(winners) == top_k else None

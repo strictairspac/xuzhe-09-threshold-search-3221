@@ -14,3 +14,8 @@ class BatchCreate(BaseModel):
 class RunCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     input_id: UUID
+
+
+class RebuildRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    input_id: UUID

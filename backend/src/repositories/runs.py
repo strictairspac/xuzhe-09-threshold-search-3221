@@ -1,10 +1,11 @@
 from sqlalchemy import and_, or_, select
 
-from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
+from src.constants import Action, IndexStatus, LEASE_MS, MAX_ATTEMPTS, Status
 from src.database import engine
 from src.encoding import checksum, new_id, now_ms
-from src.models import inputs, results, runs
+from src.models import index_sets, inputs, results, runs
 from src.repositories.audit import record
+from src.repositories.index_sets import ensure_build_started, sweep_retired
 
 
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
@@ -18,6 +19,8 @@ def enqueue(batch_id: str, actor: str):
     with engine.begin() as connection:
         connection.execute(runs.insert().values(**row))
         record(connection, actor, Action.QUEUE, row["id"])
+    # 首次联检触发索引集构建；重建期间任务保持 queued，选段不受阻断
+    ensure_build_started(batch_id, actor)
     return row
 
 
@@ -39,12 +42,23 @@ def claim_next():
             ))
             record(connection, row["actor"], Action.COMPLETE, row["id"])
             return None
+        active = connection.execute(
+            select(index_sets.c.id).where(
+                index_sets.c.input_id == row["input_id"],
+                index_sets.c.status == IndexStatus.ACTIVE,
+            )
+        ).scalar_one_or_none()
+        if active is None:
+            # 索引集仍在重建或核对：释放行锁，稍后再试，构建在独立通道推进
+            return None
         claim = new_id()
+        pinned = row["index_set_id"] or active
         connection.execute(runs.update().where(runs.c.id == row["id"]).values(
-            status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim, lease_at_ms=now + LEASE_MS,
+            status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim,
+            lease_at_ms=now + LEASE_MS, index_set_id=pinned,
         ))
         payload = connection.execute(select(inputs.c.payload).where(inputs.c.id == row["input_id"])).scalar_one()
-        return row["id"], claim, row["actor"], payload
+        return row["id"], claim, row["actor"], payload, pinned
 
 
 def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
@@ -62,12 +76,19 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
         record(connection, actor, Action.COMPLETE, run_id)
-        return True
+    # 任务结束后尝试回收无人引用的退役索引集
+    sweep_retired(actor)
+    return True
 
 
 def get_run(run_id: str):
-    query = select(*public, results.c.evidence, results.c.checksum).select_from(
+    query = select(
+        *public, results.c.evidence, results.c.checksum,
+        index_sets.c.generation.label("index_generation"),
+        index_sets.c.score_checksum.label("index_score_checksum"),
+    ).select_from(
         runs.outerjoin(results, runs.c.id == results.c.run_id)
+        .outerjoin(index_sets, runs.c.index_set_id == index_sets.c.id)
     ).where(runs.c.id == run_id)
     with engine.connect() as connection:
         row = connection.execute(query).mappings().first()

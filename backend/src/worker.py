@@ -4,6 +4,7 @@ import threading
 
 from src.database import cache, worker_key
 from src.services.execution import execute_next
+from src.services.indexing import run_build_pass
 
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,8 @@ def main():
     try:
         while not stopping.is_set():
             try:
-                active = execute_next()
+                # 重建通道与联检通道相互独立：索引分块构建、核对期间选段照常认领
+                active = run_build_pass() is not None or execute_next()
             except Exception:
                 logger.exception("Retrying execution loop after service error")
                 active = False
